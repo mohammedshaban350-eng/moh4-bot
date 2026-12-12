@@ -1,0 +1,37 @@
+name: MOH4 Daily Scan
+
+on:
+  schedule:
+    # 00:10 UTC = 02:10 بتوقيت القاهرة (بعد إغلاق شمعة Binance بـ 10 دقايق)
+    - cron: "10 0 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: moh4-daily
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run MOH4 scan
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python3 scan_moh4.py --sweep-mode low
+
+      - name: Upload results CSV
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: moh4-matches-${{ github.run_id }}
+          path: moh4_matches.csv
+          if-no-files-found: ignore
+          retention-days: 30
