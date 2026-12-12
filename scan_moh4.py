@@ -6,8 +6,9 @@
 
 الشروط:
   1) الشمعة صعودية: Close > Open
-  2) جسمها ابتلع كامل جسم الشمعة السابقة
-  3) سحب سيولة من الشمعة السابقة: Low < PrevLow (كسر اللو بالذيل)
+  2) جسمها يغطي جسم الشمعة السابقة من تحت (Open <= Prev Body Bottom)
+  3) الإغلاق فوق هاي الشمعة السابقة بالكامل (Close > Prev High)
+  4) سحب سيولة من الشمعة السابقة: Low < PrevLow (كسر اللو بالذيل)
 
 بيستخدم data-api.binance.vision (بيانات عامة) عشان يشتغل من سيرفرات GitHub.
 بيبعت النتائج على تليجرام لو TELEGRAM_BOT_TOKEN و TELEGRAM_CHAT_ID موجودين.
@@ -89,7 +90,8 @@ def scan_symbol(symbol, now_ms, sweep_mode):
         prev_body_bot = min(po, pc)
 
         bullish = c > o
-        engulf = (o <= prev_body_bot) and (c >= prev_body_top)
+        body_engulf = o <= prev_body_bot
+        close_above_prev_high = c > ph
         swept_low = l < pl
         swept_high = h > ph
 
@@ -100,7 +102,7 @@ def scan_symbol(symbol, now_ms, sweep_mode):
         else:
             sweep_ok = True
 
-        if not (bullish and engulf and sweep_ok):
+        if not (bullish and body_engulf and close_above_prev_high and sweep_ok):
             return None
 
         open_time = datetime.fromtimestamp(int(last[0]) / 1000, tz=timezone.utc)
@@ -120,7 +122,8 @@ def scan_symbol(symbol, now_ms, sweep_mode):
             "prev_low": pl,
             "prev_body_top": prev_body_top,
             "prev_body_bot": prev_body_bot,
-            "body_engulf": engulf,
+            "body_engulf": body_engulf,
+            "close_above_prev_high": close_above_prev_high,
             "swept_prev_low": swept_low,
             "swept_prev_high": swept_high,
             "quote_volume": float(last[7]),
@@ -231,6 +234,7 @@ def main():
         "prev_body_top",
         "prev_body_bot",
         "body_engulf",
+        "close_above_prev_high",
         "swept_prev_low",
         "swept_prev_high",
         "quote_volume",
