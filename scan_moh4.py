@@ -68,7 +68,7 @@ def get_symbols():
     return sorted(symbols)
 
 
-def scan_symbol(symbol, now_ms, sweep_mode):
+def scan_symbol(symbol, now_ms, sweep_mode, daily_mode="high"):
     try:
         klines = http_json(
             "/api/v3/klines?" + urllib.parse.urlencode(
@@ -105,7 +105,12 @@ def scan_symbol(symbol, now_ms, sweep_mode):
         else:
             sweep_ok = True
 
-        if not (bullish and body_engulf and close_above_prev_high and sweep_ok):
+        if daily_mode == "full4":
+            ok = bullish and body_engulf and close_above_prev_high and sweep_ok
+        else:
+            # الوضع الافتراضي high = صعودية + إغلاق فوق هاي الشمعة السابقة
+            ok = bullish and close_above_prev_high
+        if not ok:
             return None
 
         open_time = datetime.fromtimestamp(int(last[0]) / 1000, tz=timezone.utc)
@@ -230,7 +235,7 @@ def btc_line(v):
     )
 
 
-def build_message(matches, sweep_mode, btc=None):
+def build_message(matches, sweep_mode, btc=None, daily_mode="high"):
     candle_date = (
         matches[0]["candle_date_utc"]
         if matches
@@ -249,7 +254,7 @@ def build_message(matches, sweep_mode, btc=None):
     if not matches:
         lines.append("مفيش إشارات النهاردة.")
     else:
-        for i, m in enumerate(matches[:20], start=1):
+        for i, m in enumerate(matches, start=1):
             lines.append(
                 f"{i}) {m.get('ta_stars','')} {m['symbol']} | {m['close']:g} | "
                 f"{m['change_pct']:+.2f}% | تقييم {m.get('ta_score',0)}"
@@ -258,34 +263,48 @@ def build_message(matches, sweep_mode, btc=None):
                 f"   دخول {ta.fmt_price(m['entry'])} | ستوب {ta.fmt_price(m['stop'])} | "
                 f"هدف1 {ta.fmt_price(m['tp1'])} | هدف2 {ta.fmt_price(m['tp2'])} | RR {m['rr']:.1f}"
             )
-        if len(matches) > 20:
-            lines.append(f"... +{len(matches) - 20} عملة في الـCSV")
 
     lines.append("──────────────")
     lines.append(btc_line(btc))
-    lines.append(f"1D | SweepMode {sweep_mode} | Binance Spot USDT (USDT فقط)")
+    lines.append(f"1D | DailyMode {daily_mode} | SweepMode {sweep_mode} | Binance Spot USDT (USDT فقط)")
     return "\n".join(lines)
 
 
-def send_telegram(token, chat_id, text):
+def send_telegram(token, chat_id, text, limit=3900):
+    """بيبعت الرسالة، ولو طويلة بيقسّمها على أكتر من رسالة (حد تليجرام 4096)."""
     url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = json.dumps(
-        {
-            "chat_id": str(chat_id),
-            "text": text,
-            "disable_web_page_preview": True,
-        }
-    ).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=payload,
-        headers={"Content-Type": "application/json; charset=utf-8"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=25) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
-    if not body.get("ok"):
-        raise RuntimeError(f"Telegram error: {body}")
+    chunks = []
+    cur = ""
+    for line in text.split("\n"):
+        if len(cur) + len(line) + 1 > limit:
+            if cur:
+                chunks.append(cur)
+            cur = line
+        else:
+            cur = f"{cur}\n{line}" if cur else line
+    if cur:
+        chunks.append(cur)
+
+    for i, chunk in enumerate(chunks):
+        payload = json.dumps(
+            {
+                "chat_id": str(chat_id),
+                "text": chunk,
+                "disable_web_page_preview": True,
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={"Content-Type": "application/json; charset=utf-8"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        if not body.get("ok"):
+            raise RuntimeError(f"Telegram error: {body}")
+        print(f"TELEGRAM_CHUNK {i + 1}/{len(chunks)} sent", flush=True)
+    return len(chunks)
 
 
 def main():
@@ -297,17 +316,26 @@ def main():
         help="low (افتراضي) = كسر لو الشمعة السابقة، any = لو أو هاي، none = بدون شرط",
     )
     parser.add_argument("--no-telegram", action="store_true")
+    parser.add_argument(
+        "--daily-mode",
+        choices=["high", "full4"],
+        default="high",
+        help="high (افتراضي) = صعودية + إغلاق فوق هاي السابقة | full4 = شروط محمد 4 كاملة",
+    )
     args = parser.parse_args()
 
     now_ms = int(time.time() * 1000)
     symbols = get_symbols()
-    print(f"TOTAL_USDT_SPOT={len(symbols)} SWEEP_MODE={args.sweep_mode}", flush=True)
+    print(
+        f"TOTAL_USDT_SPOT={len(symbols)} SWEEP_MODE={args.sweep_mode} DAILY_MODE={args.daily_mode}",
+        flush=True,
+    )
 
     matches = []
     done = 0
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
         futures = {
-            pool.submit(scan_symbol, sym, now_ms, args.sweep_mode): sym
+            pool.submit(scan_symbol, sym, now_ms, args.sweep_mode, args.daily_mode): sym
             for sym in symbols
         }
         for fut in as_completed(futures):
@@ -390,7 +418,9 @@ def main():
 
     try:
         send_telegram(
-            token, chat_id, build_message(matches, args.sweep_mode, btc_view(now_ms))
+            token,
+            chat_id,
+            build_message(matches, args.sweep_mode, btc_view(now_ms), args.daily_mode),
         )
         print("TELEGRAM_SENT=True", flush=True)
         return 0
