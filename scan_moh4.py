@@ -26,6 +26,8 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
+import ta
+
 BASE_URL = os.environ.get("BINANCE_BASE", "https://data-api.binance.vision")
 USER_AGENT = "moh4-scan/1.0 (+https://github.com)"
 MAX_WORKERS = int(os.environ.get("MOH4_WORKERS", "10"))
@@ -61,6 +63,7 @@ def get_symbols():
         if s.get("status") == "TRADING"
         and s.get("isSpotTradingAllowed") is True
         and s.get("quoteAsset") == "USDT"
+        and ta.is_plain_usdt(s["symbol"])
     ]
     return sorted(symbols)
 
@@ -134,32 +137,133 @@ def scan_symbol(symbol, now_ms, sweep_mode):
         return None
 
 
-def build_message(matches, sweep_mode):
-    candle_date = matches[0]["candle_date_utc"] if matches else (
-        datetime.now(timezone.utc).date().isoformat()
+def closed_rows(symbol, interval, limit, now_ms):
+    rows = http_json(
+        "/api/v3/klines?"
+        + urllib.parse.urlencode({"symbol": symbol, "interval": interval, "limit": limit})
+    )
+    return [k for k in rows if int(k[6]) < now_ms]
+
+
+def enrich(m, now_ms):
+    m["ta_score"] = 0
+    m["ta_stars"] = ""
+    m["ta_priority"] = "-"
+    m["ta_reasons"] = ""
+    m["entry"] = m["close"]
+    m["stop"] = 0.0
+    m["tp1"] = 0.0
+    m["tp2"] = 0.0
+    m["rr"] = 0.0
+    m["rsi"] = 0.0
+    m["atr_pct"] = 0.0
+    try:
+        daily = closed_rows(m["symbol"], "1d", 210, now_ms)
+        h1 = closed_rows(m["symbol"], "1h", 210, now_ms)
+        info = ta.technical_score(daily, h1)
+        if not info:
+            return m
+
+        entry = m["close"]
+        a = info["atr"]
+        if a <= 0:
+            a = entry * 0.02
+        stop = min(m["low"], entry - 1.0 * a) * 0.999
+        if stop >= entry:
+            stop = entry - 1.5 * a
+        risk = entry - stop
+        tp1 = entry + 2.0 * a
+        tp2 = entry + 4.0 * a
+        rr = (tp1 - entry) / risk if risk > 0 else 0.0
+
+        m.update(
+            {
+                "ta_score": info["score"],
+                "ta_stars": info["stars"],
+                "ta_priority": info["priority"],
+                "ta_reasons": " | ".join(info["reasons"][:4]),
+                "entry": round(entry, 10),
+                "stop": round(stop, 10),
+                "tp1": round(tp1, 10),
+                "tp2": round(tp2, 10),
+                "rr": round(rr, 2),
+                "rsi": info["rsi"],
+                "atr_pct": info["atr_pct"],
+            }
+        )
+    except Exception as e:
+        print(f"WARN ta {m['symbol']}: {e}", flush=True)
+    return m
+
+
+def btc_view(now_ms):
+    try:
+        d = closed_rows("BTCUSDT", "1d", 60, now_ms)
+        h1 = closed_rows("BTCUSDT", "1h", 60, now_ms)
+        closes = [float(k[4]) for k in d]
+        h1c = [float(k[4]) for k in h1]
+        price = float(h1[-1][4]) if h1 else closes[-1]
+        e50 = ta.ema(closes, 50) if len(closes) >= 50 else ta.ema(closes, len(closes))
+        e50h = ta.ema(h1c, 50)
+        e200h = ta.ema(h1c, 200) if len(h1c) >= 200 else ta.ema(h1c, len(h1c))
+        d_chg = (
+            ((closes[-1] - closes[-2]) / closes[-2] * 100)
+            if len(closes) >= 2 and closes[-2]
+            else 0.0
+        )
+        return {
+            "price": price,
+            "daily_above": closes[-1] > e50,
+            "daily_chg": round(d_chg, 2),
+            "h1_trend": "صاعد" if e50h > e200h else "هابط",
+        }
+    except Exception:
+        return None
+
+
+def btc_line(v):
+    if not v:
+        return "₿ BTC: تعذر جلب البيانات"
+    return (
+        f"₿ BTC: {v['price']:,.0f}$ | 1D {'فوق' if v['daily_above'] else 'تحت'} EMA50 "
+        f"({v['daily_chg']:+.2f}%) | 1H {v['h1_trend']}"
+    )
+
+
+def build_message(matches, sweep_mode, btc=None):
+    candle_date = (
+        matches[0]["candle_date_utc"]
+        if matches
+        else datetime.now(timezone.utc).date().isoformat()
     )
     now_txt = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
+    high = sum(1 for m in matches if m.get("ta_score", 0) >= 70)
+    mid = sum(1 for m in matches if 50 <= m.get("ta_score", 0) < 70)
     lines = [
         "🔔 استراتيجية محمد 4 — إغلاق يومي",
         f"📅 الشمعة: {candle_date} | UTC {now_txt}",
-        f"✅ عدد العملات: {len(matches)}",
+        f"✅ العدد: {len(matches)} | ⭐⭐⭐ عالية: {high} | ⭐⭐ متوسطة: {mid}",
         "──────────────",
     ]
 
     if not matches:
         lines.append("مفيش إشارات النهاردة.")
     else:
-        for i, m in enumerate(matches[:15], start=1):
-            sweep_txt = "لو+هاي" if m["swept_prev_high"] else "لو"
+        for i, m in enumerate(matches[:20], start=1):
             lines.append(
-                f"{i}) {m['symbol']} | {m['close']:g} | {m['change_pct']:+.2f}% | "
-                f"QV {m['quote_volume']:,.0f} | سحب: {sweep_txt}"
+                f"{i}) {m.get('ta_stars','')} {m['symbol']} | {m['close']:g} | "
+                f"{m['change_pct']:+.2f}% | تقييم {m.get('ta_score',0)}"
             )
-        if len(matches) > 15:
-            lines.append(f"... +{len(matches) - 15} عملة كمان في الـCSV")
+            lines.append(
+                f"   دخول {ta.fmt_price(m['entry'])} | ستوب {ta.fmt_price(m['stop'])} | "
+                f"هدف1 {ta.fmt_price(m['tp1'])} | هدف2 {ta.fmt_price(m['tp2'])} | RR {m['rr']:.1f}"
+            )
+        if len(matches) > 20:
+            lines.append(f"... +{len(matches) - 20} عملة في الـCSV")
 
     lines.append("──────────────")
-    lines.append(f"الفريم: 1D | SweepMode: {sweep_mode} | Binance Spot")
+    lines.append(btc_line(btc))
+    lines.append(f"1D | SweepMode {sweep_mode} | Binance Spot USDT (USDT فقط)")
     return "\n".join(lines)
 
 
@@ -219,6 +323,13 @@ def main():
 
     matches.sort(key=lambda m: m["quote_volume"], reverse=True)
 
+    # تحليل فني لكل عملة + أولوية + دخول/ستوب/أهداف
+    if matches:
+        with ThreadPoolExecutor(max_workers=max(2, min(8, len(matches)))) as pool:
+            list(pool.map(lambda m: enrich(m, now_ms), matches))
+    matches.sort(key=lambda m: (m.get("ta_score", 0), m["quote_volume"]), reverse=True)
+    print(f"TA_DONE enriched={len(matches)}", flush=True)
+
     fieldnames = [
         "symbol",
         "candle_date_utc",
@@ -239,6 +350,17 @@ def main():
         "swept_prev_high",
         "quote_volume",
         "trades",
+        "ta_score",
+        "ta_priority",
+        "ta_stars",
+        "ta_reasons",
+        "entry",
+        "stop",
+        "tp1",
+        "tp2",
+        "rr",
+        "rsi",
+        "atr_pct",
     ]
     with open(OUT_FILE, "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -249,7 +371,8 @@ def main():
     for m in matches:
         print(
             f"MATCH: {m['symbol']} | {m['candle_date_utc']} | close={m['close']:g} | "
-            f"sweptLow={m['swept_prev_low']} sweptHigh={m['swept_prev_high']} | "
+            f"score={m.get('ta_score',0)} | entry={m['entry']:g} stop={m['stop']:g} "
+            f"tp1={m['tp1']:g} tp2={m['tp2']:g} rr={m['rr']} | "
             f"QV={m['quote_volume']:,.0f}",
             flush=True,
         )
@@ -266,7 +389,9 @@ def main():
         return 1
 
     try:
-        send_telegram(token, chat_id, build_message(matches, args.sweep_mode))
+        send_telegram(
+            token, chat_id, build_message(matches, args.sweep_mode, btc_view(now_ms))
+        )
         print("TELEGRAM_SENT=True", flush=True)
         return 0
     except Exception as e:
