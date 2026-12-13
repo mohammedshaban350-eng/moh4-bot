@@ -72,7 +72,7 @@ def scan_symbol(symbol, now_ms, sweep_mode, daily_mode="high"):
     try:
         klines = http_json(
             "/api/v3/klines?" + urllib.parse.urlencode(
-                {"symbol": symbol, "interval": "1d", "limit": 6}
+                {"symbol": symbol, "interval": "1d", "limit": 25}
             )
         )
         if not klines or len(klines) < 2:
@@ -97,6 +97,11 @@ def scan_symbol(symbol, now_ms, sweep_mode, daily_mode="high"):
         close_above_prev_high = c > ph
         swept_low = l < pl
         swept_high = h > ph
+
+        # سحب سيولة SMC: كسر قاع سويّنغ سابق (آخر 10 شموع) والرجوع فوقه
+        prior10 = closed[-11:-1] if len(closed) >= 11 else closed[:-1]
+        swing_low_10 = min(float(k[3]) for k in prior10) if prior10 else pl
+        deep_sweep = l < swing_low_10 and c > swing_low_10
 
         if sweep_mode == "low":
             sweep_ok = swept_low
@@ -134,6 +139,9 @@ def scan_symbol(symbol, now_ms, sweep_mode, daily_mode="high"):
             "close_above_prev_high": close_above_prev_high,
             "swept_prev_low": swept_low,
             "swept_prev_high": swept_high,
+            "smc_sweep": bool(swept_low),
+            "deep_sweep": bool(deep_sweep),
+            "swing_low_10": swing_low_10,
             "quote_volume": float(last[7]),
             "trades": int(last[8]),
         }
@@ -244,10 +252,13 @@ def build_message(matches, sweep_mode, btc=None, daily_mode="high"):
     now_txt = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
     high = sum(1 for m in matches if m.get("ta_score", 0) >= 70)
     mid = sum(1 for m in matches if 50 <= m.get("ta_score", 0) < 70)
+    sweeps = sum(1 for m in matches if m.get("smc_sweep"))
+    deeps = sum(1 for m in matches if m.get("deep_sweep"))
     lines = [
         "🔔 استراتيجية محمد 4 — إغلاق يومي",
         f"📅 الشمعة: {candle_date} | UTC {now_txt}",
         f"✅ العدد: {len(matches)} | ⭐⭐⭐ عالية: {high} | ⭐⭐ متوسطة: {mid}",
+        f"💧 سحب لو الشمعة السابقة: {sweeps} | 🌊 سحب قاع 10 أيام: {deeps}",
         "──────────────",
     ]
 
@@ -255,8 +266,9 @@ def build_message(matches, sweep_mode, btc=None, daily_mode="high"):
         lines.append("مفيش إشارات النهاردة.")
     else:
         for i, m in enumerate(matches, start=1):
+            mark = "💧 " if m.get("smc_sweep") else ("🌊 " if m.get("deep_sweep") else "")
             lines.append(
-                f"{i}) {m.get('ta_stars','')} {m['symbol']} | {m['close']:g} | "
+                f"{i}) {mark}{m.get('ta_stars','')} {m['symbol']} | {m['close']:g} | "
                 f"{m['change_pct']:+.2f}% | تقييم {m.get('ta_score',0)}"
             )
             lines.append(
@@ -266,6 +278,7 @@ def build_message(matches, sweep_mode, btc=None, daily_mode="high"):
 
     lines.append("──────────────")
     lines.append(btc_line(btc))
+    lines.append("💧 سحب لو الشمعة السابقة | 🌊 سحب قاع 10 أيام (SMC) — علامات تمييز مش شرط")
     lines.append(f"1D | DailyMode {daily_mode} | SweepMode {sweep_mode} | Binance Spot USDT (USDT فقط)")
     return "\n".join(lines)
 
@@ -355,7 +368,15 @@ def main():
     if matches:
         with ThreadPoolExecutor(max_workers=max(2, min(8, len(matches)))) as pool:
             list(pool.map(lambda m: enrich(m, now_ms), matches))
-    matches.sort(key=lambda m: (m.get("ta_score", 0), m["quote_volume"]), reverse=True)
+    matches.sort(
+        key=lambda m: (
+            m.get("ta_score", 0),
+            bool(m.get("smc_sweep") or m.get("deep_sweep")),
+            bool(m.get("smc_sweep")),
+            m["quote_volume"],
+        ),
+        reverse=True,
+    )
     print(f"TA_DONE enriched={len(matches)}", flush=True)
 
     fieldnames = [
@@ -376,6 +397,9 @@ def main():
         "close_above_prev_high",
         "swept_prev_low",
         "swept_prev_high",
+        "smc_sweep",
+        "deep_sweep",
+        "swing_low_10",
         "quote_volume",
         "trades",
         "ta_score",
@@ -399,7 +423,8 @@ def main():
     for m in matches:
         print(
             f"MATCH: {m['symbol']} | {m['candle_date_utc']} | close={m['close']:g} | "
-            f"score={m.get('ta_score',0)} | entry={m['entry']:g} stop={m['stop']:g} "
+            f"score={m.get('ta_score',0)} | sweep={'Y' if m.get('smc_sweep') else 'N'} | "
+            f"entry={m['entry']:g} stop={m['stop']:g} "
             f"tp1={m['tp1']:g} tp2={m['tp2']:g} rr={m['rr']} | "
             f"QV={m['quote_volume']:,.0f}",
             flush=True,
