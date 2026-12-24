@@ -4,7 +4,7 @@
 MOH4 - استراتيجية محمد 4 (فريم 5 دقائق) — نفس منطق MOH5 (1H) بالضبط
 ====================================================================
 
-السوق: أعلى 10 عملات رابحة (24h) على Binance Spot USDT وقت المسح،
+السوق: أعلى 25 عملة رابحة (24h) على Binance Spot USDT وقت المسح،
        من غير العملات المستقرة (ta.is_plain_usdt).
 
 الشمعات (5m):
@@ -51,7 +51,7 @@ OUT_FILE = "moh4_matches.csv"
 MAX_WORKERS = int(os.environ.get("MOH4_WORKERS", "8"))
 TIMEOUT = 25
 
-TOP_GAINERS_N = int(os.environ.get("MOH4_TOP_GAINERS_N", "10"))
+TOP_GAINERS_N = int(os.environ.get("MOH4_TOP_GAINERS_N", "25"))
 MAX_UPPER_WICK_PCT = float(os.environ.get("MOH4_MAX_UPPER_WICK_PCT", "15"))
 ZONE_LOW_PCT = float(os.environ.get("MOH4_ZONE_LOW_PCT", "40"))
 ZONE_HIGH_PCT = float(os.environ.get("MOH4_ZONE_HIGH_PCT", "60"))
