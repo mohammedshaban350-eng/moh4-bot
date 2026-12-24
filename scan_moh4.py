@@ -1,19 +1,27 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-استراتيجية محمد 4 — سكان يومي على Binance Spot / USDT
-الفريم: 1D | آخر شمعة يومية مقفولة
+MOH4 - استراتيجية محمد 4 (فريم 5 دقائق) — نفس منطق MOH5 (1H) بالضبط
+====================================================================
 
-الشروط:
-  1) الشمعة صعودية: Close > Open
-  2) جسمها يغطي جسم الشمعة السابقة من تحت (Open <= Prev Body Bottom)
-  3) الإغلاق فوق هاي الشمعة السابقة بالكامل (Close > Prev High)
-  4) سحب سيولة من الشمعة السابقة: Low < PrevLow (كسر اللو بالذيل)
+السوق: أعلى 10 عملات رابحة (24h) على Binance Spot USDT وقت المسح،
+       من غير العملات المستقرة (ta.is_plain_usdt).
 
-بيستخدم data-api.binance.vision (بيانات عامة) عشان يشتغل من سيرفرات GitHub.
-بيبعت النتائج على تليجرام لو TELEGRAM_BOT_TOKEN و TELEGRAM_CHAT_ID موجودين.
+الشمعات (5m):
+  1) شمعة قبل الإعداد (مرجع) = C1
+  2) شمعة الإعداد (مقفولة) = C2:
+     - خضراء: Close > Open
+     - تقفل فوق هاي C1: Close2 > High1
+     - سحبت سيولة: Low2 < Low1 (بعمق >= 0.1%)
+     - الديل العلوي <= 15% من حجم الشمعة الكلي
+     - قيمة تداول C2 >= 10,000 USDT
+     - C1 مش Doji (High != Low)
+  3) شمعة الـ5د اللي قفلت بعد C2 = C3:
+     - التنبيه أول ما سعرها يلمس منطقة 40-60% من جسم C2.
+
+بما إن المسح كل 5 دقائق، بنفحص C3 بعد ما تقفل (مفيش لمسة بتتفوت).
+الفحص: كل 5 دقائق / 24 ساعة (GitHub Actions).
 """
-
 import argparse
 import csv
 import json
@@ -28,431 +36,387 @@ from datetime import datetime, timezone
 
 import ta
 
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
 BASE_URL = os.environ.get("BINANCE_BASE", "https://data-api.binance.vision")
-USER_AGENT = "moh4-scan/1.0 (+https://github.com)"
-MAX_WORKERS = int(os.environ.get("MOH4_WORKERS", "10"))
+USER_AGENT = "moh4-scan/4.0"
+TIMEFRAME = "5m"
+STEP_MS = 5 * 60 * 1000
+STATE_FILE = "moh4_state.json"
 OUT_FILE = "moh4_matches.csv"
+MAX_WORKERS = int(os.environ.get("MOH4_WORKERS", "8"))
+TIMEOUT = 25
+
+TOP_GAINERS_N = int(os.environ.get("MOH4_TOP_GAINERS_N", "10"))
+MAX_UPPER_WICK_PCT = float(os.environ.get("MOH4_MAX_UPPER_WICK_PCT", "15"))
+ZONE_LOW_PCT = float(os.environ.get("MOH4_ZONE_LOW_PCT", "40"))
+ZONE_HIGH_PCT = float(os.environ.get("MOH4_ZONE_HIGH_PCT", "60"))
+MIN_SWEEP_PCT = float(os.environ.get("MOH4_MIN_SWEEP_PCT", "0.1"))
+MIN_C2_TURNOVER_USDT = float(os.environ.get("MOH4_MIN_C2_TURNOVER_USDT", "10000"))
+EXCLUDE_C1_DOJI = os.environ.get("MOH4_EXCLUDE_C1_DOJI", "1") == "1"
 
 
-def http_json(path, retries=4, timeout=25):
+def log(msg):
+    line = f"[{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
+    print(line, flush=True)
+
+
+def http_json(path, retries=4):
     url = BASE_URL + path
     last_err = None
     for attempt in range(retries):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             last_err = e
-            # 429 / 418 = rate limit، 5xx = مشكلة مؤقتة
             if e.code in (418, 429) or 500 <= e.code < 600:
                 time.sleep(2 + attempt * 3)
                 continue
             raise
-        except Exception as e:  # network hiccup
+        except Exception as e:
             last_err = e
             time.sleep(1 + attempt * 2)
     raise last_err
 
 
+def fnum(v):
+    try:
+        return float(v)
+    except Exception:
+        return 0.0
+
+
 def get_symbols():
     info = http_json("/api/v3/exchangeInfo")
-    symbols = [
+    return {
         s["symbol"]
         for s in info.get("symbols", [])
         if s.get("status") == "TRADING"
         and s.get("isSpotTradingAllowed") is True
         and s.get("quoteAsset") == "USDT"
         and ta.is_plain_usdt(s["symbol"])
-    ]
-    return sorted(symbols)
+    }
 
 
-def scan_symbol(symbol, now_ms, sweep_mode, daily_mode="high"):
+def get_top_gainers(now_ms):
+    """Top N 24h % gainers among Binance Spot USDT plain pairs at scan time."""
+    valid = get_symbols()
+    tickers = http_json("/api/v3/ticker/24hr")
+    rows = []
+    for t in tickers:
+        sym = t.get("symbol", "")
+        if sym not in valid:
+            continue
+        chg = fnum(t.get("priceChangePercent"))
+        rows.append({
+            "symbol": sym,
+            "change_pct": round(chg, 2),
+            "last_price": fnum(t.get("lastPrice")),
+            "quote_volume_24h": fnum(t.get("quoteVolume")),
+        })
+    rows.sort(key=lambda x: x["change_pct"], reverse=True)
+    return rows[:TOP_GAINERS_N]
+
+
+def get_klines(symbol, interval, limit, start_time=None):
+    params = {"symbol": symbol, "interval": interval, "limit": limit}
+    if start_time is not None:
+        params["startTime"] = int(start_time)
+    return http_json("/api/v3/klines?" + urllib.parse.urlencode(params))
+
+
+def load_state():
     try:
-        klines = http_json(
-            "/api/v3/klines?" + urllib.parse.urlencode(
-                {"symbol": symbol, "interval": "1d", "limit": 25}
-            )
-        )
-        if not klines or len(klines) < 2:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {"version": 4, "timeframe": TIMEFRAME, "setups": {}, "alerted": {}}
+
+
+def save_state(state):
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, STATE_FILE)
+
+
+def pack(k):
+    return {
+        "open_time": int(k[0]),
+        "open": fnum(k[1]),
+        "high": fnum(k[2]),
+        "low": fnum(k[3]),
+        "close": fnum(k[4]),
+        "base_volume": fnum(k[5]),
+        "close_time": int(k[6]),
+    }
+
+
+def ts_str(ms):
+    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+
+
+def setup_key(symbol, c2_open_ms):
+    return f"{symbol}|{ts_str(c2_open_ms)}"
+
+
+def check_setup(gainer, now_ms):
+    """C2 = last closed 5m, C1 = previous, C3 = closed 5m right after C2."""
+    symbol = gainer["symbol"]
+    try:
+        rows = get_klines(symbol, TIMEFRAME, 6)
+        closed = [k for k in rows if int(k[6]) < now_ms]
+        if len(closed) < 3:
+            return None
+        c1, c2, c3 = pack(closed[-3]), pack(closed[-2]), pack(closed[-1])
+        # ensure consecutive 5m candles
+        if c2["open_time"] != c1["open_time"] + STEP_MS or c3["open_time"] != c2["open_time"] + STEP_MS:
+            return None
+        o1, h1, l1, c1c = c1["open"], c1["high"], c1["low"], c1["close"]
+        o2, h2, l2, c2c = c2["open"], c2["high"], c2["low"], c2["close"]
+        if o2 <= 0 or h2 <= l2:
             return None
 
-        # الشموع المقفولة فقط
-        closed = [k for k in klines if int(k[6]) < now_ms]
-        if len(closed) < 2:
+        green = c2c > o2
+        close_above_h1 = c2c > h1
+        swept_l1 = l2 < l1
+        total = h2 - l2
+        upper_wick = h2 - max(o2, c2c)
+        upper_wick_pct = (upper_wick / total) * 100 if total > 0 else 100.0
+        small_upper_wick = upper_wick_pct <= MAX_UPPER_WICK_PCT
+
+        if not (green and close_above_h1 and swept_l1 and small_upper_wick):
             return None
 
-        prev = closed[-2]
-        last = closed[-1]
-
-        po, ph, pl, pc = float(prev[1]), float(prev[2]), float(prev[3]), float(prev[4])
-        o, h, l, c = float(last[1]), float(last[2]), float(last[3]), float(last[4])
-
-        prev_body_top = max(po, pc)
-        prev_body_bot = min(po, pc)
-
-        bullish = c > o
-        body_engulf = o <= prev_body_bot
-        close_above_prev_high = c > ph
-        swept_low = l < pl
-        swept_high = h > ph
-
-        # سحب سيولة SMC: كسر قاع سويّنغ سابق (آخر 10 شموع) والرجوع فوقه
-        prior10 = closed[-11:-1] if len(closed) >= 11 else closed[:-1]
-        swing_low_10 = min(float(k[3]) for k in prior10) if prior10 else pl
-        deep_sweep = l < swing_low_10 and c > swing_low_10
-
-        if sweep_mode == "low":
-            sweep_ok = swept_low
-        elif sweep_mode == "any":
-            sweep_ok = swept_low or swept_high
-        else:
-            sweep_ok = True
-
-        if daily_mode == "full4":
-            ok = bullish and body_engulf and close_above_prev_high and sweep_ok
-        else:
-            # الوضع الافتراضي high = صعودية + إغلاق فوق هاي الشمعة السابقة
-            ok = bullish and close_above_prev_high
-        if not ok:
+        if EXCLUDE_C1_DOJI and h1 == l1:
+            return None
+        sweep_pct = ((l1 - l2) / l1) * 100 if l1 else 0.0
+        if sweep_pct < MIN_SWEEP_PCT:
+            return None
+        c2_turnover = c2["base_volume"] * ((o2 + h2 + l2 + c2c) / 4.0)
+        if c2_turnover < MIN_C2_TURNOVER_USDT:
             return None
 
-        open_time = datetime.fromtimestamp(int(last[0]) / 1000, tz=timezone.utc)
-        change_pct = round(((c - o) / o) * 100, 2) if o else 0.0
+        body = c2c - o2
+        zone_low = o2 + body * (ZONE_LOW_PCT / 100.0)
+        zone_high = o2 + body * (ZONE_HIGH_PCT / 100.0)
+        mid50 = o2 + body * 0.5
 
         return {
             "symbol": symbol,
-            "candle_date_utc": open_time.strftime("%Y-%m-%d"),
-            "open": o,
-            "high": h,
-            "low": l,
-            "close": c,
-            "change_pct": change_pct,
-            "prev_open": po,
-            "prev_close": pc,
-            "prev_high": ph,
-            "prev_low": pl,
-            "prev_body_top": prev_body_top,
-            "prev_body_bot": prev_body_bot,
-            "body_engulf": body_engulf,
-            "close_above_prev_high": close_above_prev_high,
-            "swept_prev_low": swept_low,
-            "swept_prev_high": swept_high,
-            "smc_sweep": bool(swept_low),
-            "deep_sweep": bool(deep_sweep),
-            "swing_low_10": swing_low_10,
-            "quote_volume": float(last[7]),
-            "trades": int(last[8]),
-        }
-    except Exception as e:
-        print(f"WARN {symbol}: {e}", flush=True)
-        return None
-
-
-def closed_rows(symbol, interval, limit, now_ms):
-    rows = http_json(
-        "/api/v3/klines?"
-        + urllib.parse.urlencode({"symbol": symbol, "interval": interval, "limit": limit})
-    )
-    return [k for k in rows if int(k[6]) < now_ms]
-
-
-def enrich(m, now_ms):
-    m["ta_score"] = 0
-    m["ta_stars"] = ""
-    m["ta_priority"] = "-"
-    m["ta_reasons"] = ""
-    m["entry"] = m["close"]
-    m["stop"] = 0.0
-    m["tp1"] = 0.0
-    m["tp2"] = 0.0
-    m["rr"] = 0.0
-    m["rsi"] = 0.0
-    m["atr_pct"] = 0.0
-    try:
-        daily = closed_rows(m["symbol"], "1d", 210, now_ms)
-        h1 = closed_rows(m["symbol"], "1h", 210, now_ms)
-        info = ta.technical_score(daily, h1)
-        if not info:
-            return m
-
-        entry = m["close"]
-        a = info["atr"]
-        if a <= 0:
-            a = entry * 0.02
-        stop = min(m["low"], entry - 1.0 * a) * 0.999
-        if stop >= entry:
-            stop = entry - 1.5 * a
-        risk = entry - stop
-        tp1 = entry + 2.0 * a
-        tp2 = entry + 4.0 * a
-        rr = (tp1 - entry) / risk if risk > 0 else 0.0
-
-        m.update(
-            {
-                "ta_score": info["score"],
-                "ta_stars": info["stars"],
-                "ta_priority": info["priority"],
-                "ta_reasons": " | ".join(info["reasons"][:4]),
-                "entry": round(entry, 10),
-                "stop": round(stop, 10),
-                "tp1": round(tp1, 10),
-                "tp2": round(tp2, 10),
-                "rr": round(rr, 2),
-                "rsi": info["rsi"],
-                "atr_pct": info["atr_pct"],
-            }
-        )
-    except Exception as e:
-        print(f"WARN ta {m['symbol']}: {e}", flush=True)
-    return m
-
-
-def btc_view(now_ms):
-    try:
-        d = closed_rows("BTCUSDT", "1d", 60, now_ms)
-        h1 = closed_rows("BTCUSDT", "1h", 60, now_ms)
-        closes = [float(k[4]) for k in d]
-        h1c = [float(k[4]) for k in h1]
-        price = float(h1[-1][4]) if h1 else closes[-1]
-        e50 = ta.ema(closes, 50) if len(closes) >= 50 else ta.ema(closes, len(closes))
-        e50h = ta.ema(h1c, 50)
-        e200h = ta.ema(h1c, 200) if len(h1c) >= 200 else ta.ema(h1c, len(h1c))
-        d_chg = (
-            ((closes[-1] - closes[-2]) / closes[-2] * 100)
-            if len(closes) >= 2 and closes[-2]
-            else 0.0
-        )
-        return {
-            "price": price,
-            "daily_above": closes[-1] > e50,
-            "daily_chg": round(d_chg, 2),
-            "h1_trend": "صاعد" if e50h > e200h else "هابط",
+            "change_pct_24h": gainer["change_pct"],
+            "c1_time": ts_str(c1["open_time"]),
+            "c2_time": ts_str(c2["open_time"]),
+            "c3_time": ts_str(c3["open_time"]),
+            "c2_open_ms": c2["open_time"],
+            "c3_open_ms": c3["open_time"],
+            "c1_high": h1, "c1_low": l1,
+            "c2_open": o2, "c2_high": h2, "c2_low": l2, "c2_close": c2c,
+            "upper_wick_pct": round(upper_wick_pct, 2),
+            "sweep_pct": round(sweep_pct, 4),
+            "c2_turnover_usdt": round(c2_turnover, 2),
+            "zone_low": zone_low,
+            "zone_high": zone_high,
+            "mid50": mid50,
+            "c3_low": c3["low"],
+            "c3_high": c3["high"],
+            "c3_close": c3["close"],
         }
     except Exception:
         return None
 
 
-def btc_line(v):
-    if not v:
-        return "₿ BTC: تعذر جلب البيانات"
-    return (
-        f"₿ BTC: {v['price']:,.0f}$ | 1D {'فوق' if v['daily_above'] else 'تحت'} EMA50 "
-        f"({v['daily_chg']:+.2f}%) | 1H {v['h1_trend']}"
-    )
+def touched_zone(setup, now_ms):
+    """Find first 1m candle inside C3 (5m) that intersects the 40-60% zone."""
+    try:
+        c3_start = setup["c3_open_ms"]
+        rows = get_klines(setup["symbol"], "1m", 10, start_time=c3_start)
+        zlo, zhi = setup["zone_low"], setup["zone_high"]
+        for k in rows:
+            ot = int(k[0])
+            if ot < c3_start or ot >= c3_start + STEP_MS:
+                continue
+            if int(k[6]) > now_ms + 1000:
+                continue
+            lo, hi, cl = fnum(k[3]), fnum(k[2]), fnum(k[4])
+            if lo <= zhi and hi >= zlo:
+                return {
+                    "touch_time": ot if int(k[6]) > now_ms else int(k[6]),
+                    "touch_low": lo,
+                    "touch_high": hi,
+                    "touch_close": cl,
+                }
+    except Exception:
+        pass
+    zlo, zhi = setup["zone_low"], setup["zone_high"]
+    if min(setup["c3_low"], setup["c3_high"]) <= max(zlo, zhi) and max(setup["c3_low"], setup["c3_high"]) >= min(zlo, zhi):
+        return {
+            "touch_time": setup["c3_open_ms"] + STEP_MS,
+            "touch_low": setup["c3_low"],
+            "touch_high": setup["c3_high"],
+            "touch_close": setup["c3_close"],
+        }
+    return None
 
 
-def build_message(matches, sweep_mode, btc=None, daily_mode="high"):
-    candle_date = (
-        matches[0]["candle_date_utc"]
-        if matches
-        else datetime.now(timezone.utc).date().isoformat()
-    )
-    now_txt = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
-    high = sum(1 for m in matches if m.get("ta_score", 0) >= 70)
-    mid = sum(1 for m in matches if 50 <= m.get("ta_score", 0) < 70)
-    sweeps = sum(1 for m in matches if m.get("smc_sweep"))
-    deeps = sum(1 for m in matches if m.get("deep_sweep"))
+def fmt(v):
+    return ta.fmt_price(v)
+
+
+def send_telegram(token, chat_id, text):
+    if not token or not chat_id:
+        return False
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    payload = json.dumps({
+        "chat_id": str(chat_id),
+        "text": text,
+        "disable_web_page_preview": True,
+    }).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+            ok = bool(body.get("ok"))
+            if not ok:
+                log(f"TELEGRAM_ERR {body}")
+            return ok
+    except Exception as e:
+        log(f"TELEGRAM_EXC {e}")
+        return False
+
+
+def build_alert(setup, touch, rank):
+    zlo, zhi = setup["zone_low"], setup["zone_high"]
+    tlo = fnum(touch.get("touch_low"))
+    thi = fnum(touch.get("touch_high"))
+    mid = fnum(setup["mid50"])
+    touched_50 = (tlo <= mid <= thi) if (tlo and thi) else False
+    near_50 = abs(fnum(touch.get("touch_close")) - mid) <= (abs(zhi - zlo) * 0.15) if zhi != zlo else False
+
     lines = [
-        "🔔 استراتيجية محمد 4 — إغلاق يومي",
-        f"📅 الشمعة: {candle_date} | UTC {now_txt}",
-        f"✅ العدد: {len(matches)} | ⭐⭐⭐ عالية: {high} | ⭐⭐ متوسطة: {mid}",
-        f"💧 سحب لو الشمعة السابقة: {sweeps} | 🌊 سحب قاع 10 أيام: {deeps}",
-        "──────────────",
+        "🔔 MOH4 — رجوع لمنطقة 40-60% (5 دقائق)",
+        f"العملة: {setup['symbol']}  (توب جينر #{rank} | 24h +{setup['change_pct_24h']:.2f}%)",
+        f"شمعة الإعداد (5د): {setup['c2_time']} UTC",
+        f"شمعة الاختبار (5د): {setup['c3_time']} UTC",
+        "",
+        "✅ شروط الإعداد (C2 مقابل C1):",
+        f"- خضراء وأقفلت فوق هاي قبلها ({fmt(setup['c2_close'])} > {fmt(setup['c1_high'])})",
+        f"- سحبت سيولة: لو C2 {fmt(setup['c2_low'])} تحت لو C1 {fmt(setup['c1_low'])} (سحب {setup['sweep_pct']:.2f}% ≥ {MIN_SWEEP_PCT:.1f}%)",
+        f"- الديل العلوي: {setup['upper_wick_pct']:.2f}% (≤ {MAX_UPPER_WICK_PCT:.0f}%)",
+        f"- حجم تداول C2: {setup['c2_turnover_usdt']:,.0f} USDT (≥ {MIN_C2_TURNOVER_USDT:,.0f})",
+        "",
+        "🎯 منطقة الاختبار (40-60% من جسم شمعة الإعداد):",
+        f"- Open: {fmt(setup['c2_open'])}",
+        f"- Close: {fmt(setup['c2_close'])}",
+        f"- 40%: {fmt(zlo)}",
+        f"- 50%: {fmt(mid)}" + ("  ✅ <<< لمس/قرب من 50%" if (touched_50 or near_50) else ""),
+        f"- 60%: {fmt(zhi)}",
+        "",
+        f"📍 السعر لمس المنطقة (low={fmt(touch.get('touch_low'))} high={fmt(touch.get('touch_high'))} close={fmt(touch.get('touch_close'))})",
+        f"⏰ وقت اللمس (UTC): {ts_str(int(touch.get('touch_time', 0)))}",
     ]
-
-    if not matches:
-        lines.append("مفيش إشارات النهاردة.")
-    else:
-        for i, m in enumerate(matches, start=1):
-            mark = "💧 " if m.get("smc_sweep") else ("🌊 " if m.get("deep_sweep") else "")
-            lines.append(
-                f"{i}) {mark}{m.get('ta_stars','')} {m['symbol']} | {m['close']:g} | "
-                f"{m['change_pct']:+.2f}% | تقييم {m.get('ta_score',0)}"
-            )
-            lines.append(
-                f"   دخول {ta.fmt_price(m['entry'])} | ستوب {ta.fmt_price(m['stop'])} | "
-                f"هدف1 {ta.fmt_price(m['tp1'])} | هدف2 {ta.fmt_price(m['tp2'])} | RR {m['rr']:.1f}"
-            )
-
-    lines.append("──────────────")
-    lines.append(btc_line(btc))
-    lines.append("💧 سحب لو الشمعة السابقة | 🌊 سحب قاع 10 أيام (SMC) — علامات تمييز مش شرط")
-    lines.append(f"1D | DailyMode {daily_mode} | SweepMode {sweep_mode} | Binance Spot USDT (USDT فقط)")
+    if touched_50:
+        lines.append("🔥 تأكيد إضافي: السعر لمس مستوى 50% من جسم شمعة الإعداد.")
+    lines += [
+        "",
+        "الخطة: مراقبة reaction من المنطقة. (تنبيه آلي — ليس توصية مالية)",
+    ]
     return "\n".join(lines)
 
 
-def send_telegram(token, chat_id, text, limit=3900):
-    """بيبعت الرسالة، ولو طويلة بيقسّمها على أكتر من رسالة (حد تليجرام 4096)."""
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    chunks = []
-    cur = ""
-    for line in text.split("\n"):
-        if len(cur) + len(line) + 1 > limit:
-            if cur:
-                chunks.append(cur)
-            cur = line
-        else:
-            cur = f"{cur}\n{line}" if cur else line
-    if cur:
-        chunks.append(cur)
-
-    for i, chunk in enumerate(chunks):
-        payload = json.dumps(
-            {
-                "chat_id": str(chat_id),
-                "text": chunk,
-                "disable_web_page_preview": True,
-            }
-        ).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=payload,
-            headers={"Content-Type": "application/json; charset=utf-8"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=25) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-        if not body.get("ok"):
-            raise RuntimeError(f"Telegram error: {body}")
-        print(f"TELEGRAM_CHUNK {i + 1}/{len(chunks)} sent", flush=True)
-    return len(chunks)
-
-
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "--sweep-mode",
-        choices=["low", "any", "none"],
-        default="low",
-        help="low (افتراضي) = كسر لو الشمعة السابقة، any = لو أو هاي، none = بدون شرط",
-    )
-    parser.add_argument("--no-telegram", action="store_true")
-    parser.add_argument(
-        "--daily-mode",
-        choices=["high", "full4"],
-        default="high",
-        help="high (افتراضي) = صعودية + إغلاق فوق هاي السابقة | full4 = شروط محمد 4 كاملة",
-    )
-    args = parser.parse_args()
-
+def scan_once(send=True, force_alert=False):
     now_ms = int(time.time() * 1000)
-    symbols = get_symbols()
-    print(
-        f"TOTAL_USDT_SPOT={len(symbols)} SWEEP_MODE={args.sweep_mode} DAILY_MODE={args.daily_mode}",
-        flush=True,
-    )
-
-    matches = []
-    done = 0
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-        futures = {
-            pool.submit(scan_symbol, sym, now_ms, args.sweep_mode, args.daily_mode): sym
-            for sym in symbols
-        }
-        for fut in as_completed(futures):
-            done += 1
-            res = fut.result()
-            if res:
-                matches.append(res)
-            if done % 50 == 0:
-                print(
-                    f"PROGRESS {done}/{len(symbols)} matches={len(matches)}",
-                    flush=True,
-                )
-
-    matches.sort(key=lambda m: m["quote_volume"], reverse=True)
-
-    # تحليل فني لكل عملة + أولوية + دخول/ستوب/أهداف
-    if matches:
-        with ThreadPoolExecutor(max_workers=max(2, min(8, len(matches)))) as pool:
-            list(pool.map(lambda m: enrich(m, now_ms), matches))
-    matches.sort(
-        key=lambda m: (
-            m.get("ta_score", 0),
-            bool(m.get("smc_sweep") or m.get("deep_sweep")),
-            bool(m.get("smc_sweep")),
-            m["quote_volume"],
-        ),
-        reverse=True,
-    )
-    print(f"TA_DONE enriched={len(matches)}", flush=True)
-
-    fieldnames = [
-        "symbol",
-        "candle_date_utc",
-        "open",
-        "high",
-        "low",
-        "close",
-        "change_pct",
-        "prev_open",
-        "prev_close",
-        "prev_high",
-        "prev_low",
-        "prev_body_top",
-        "prev_body_bot",
-        "body_engulf",
-        "close_above_prev_high",
-        "swept_prev_low",
-        "swept_prev_high",
-        "smc_sweep",
-        "deep_sweep",
-        "swing_low_10",
-        "quote_volume",
-        "trades",
-        "ta_score",
-        "ta_priority",
-        "ta_stars",
-        "ta_reasons",
-        "entry",
-        "stop",
-        "tp1",
-        "tp2",
-        "rr",
-        "rsi",
-        "atr_pct",
-    ]
-    with open(OUT_FILE, "w", newline="", encoding="utf-8-sig") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(matches)
-
-    print(f"RESULT_COUNT={len(matches)} SAVED={OUT_FILE}", flush=True)
-    for m in matches:
-        print(
-            f"MATCH: {m['symbol']} | {m['candle_date_utc']} | close={m['close']:g} | "
-            f"score={m.get('ta_score',0)} | sweep={'Y' if m.get('smc_sweep') else 'N'} | "
-            f"entry={m['entry']:g} stop={m['stop']:g} "
-            f"tp1={m['tp1']:g} tp2={m['tp2']:g} rr={m['rr']} | "
-            f"QV={m['quote_volume']:,.0f}",
-            flush=True,
-        )
-
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
-    if args.no_telegram:
-        print("TELEGRAM_SKIPPED=flag", flush=True)
-        return 0
+    state = load_state()
+    state.setdefault("setups", {})
+    state.setdefault("alerted", {})
+    state["last_run_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    state["timeframe"] = TIMEFRAME
 
-    if not token or not chat_id:
-        print("TELEGRAM_SKIPPED=missing_secrets", flush=True)
-        return 1
+    gainers = get_top_gainers(now_ms)
+    rank_by_sym = {g["symbol"]: i for i, g in enumerate(gainers, 1)}
+    log("TOP_GAINERS " + ", ".join(f"{i}.{g['symbol']}(+{g['change_pct']:.2f}%)" for i, g in enumerate(gainers, 1)))
 
+    setups = []
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
+        futs = {ex.submit(check_setup, g, now_ms): g["symbol"] for g in gainers}
+        for fu in as_completed(futs):
+            r = fu.result()
+            if r:
+                setups.append(r)
+    setups.sort(key=lambda x: rank_by_sym.get(x["symbol"], 99))
+    log(f"SETUPS_FOUND={len(setups)}")
+
+    for s in setups:
+        state["setups"][setup_key(s["symbol"], s["c2_open_ms"])] = s
+
+    fields = ["symbol", "change_pct_24h", "c1_time", "c2_time", "c3_time", "c1_high", "c1_low",
+              "c2_open", "c2_high", "c2_low", "c2_close", "upper_wick_pct", "sweep_pct",
+              "c2_turnover_usdt", "zone_low", "mid50", "zone_high", "c3_low", "c3_high", "c3_close"]
+    with open(OUT_FILE, "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(setups)
+
+    alerts = 0
+    for s in setups:
+        k = setup_key(s["symbol"], s["c2_open_ms"])
+        if state["alerted"].get(k) and not force_alert:
+            continue
+        touch = touched_zone(s, now_ms)
+        if not touch:
+            continue
+        msg = build_alert(s, touch, rank_by_sym.get(s["symbol"], 0))
+        log(f"ALERT {s['symbol']} zone {fmt(s['zone_low'])}-{fmt(s['zone_high'])} touch={fmt(touch.get('touch_close'))}")
+        ok = True
+        if send:
+            ok = send_telegram(token, chat_id, msg)
+            log(f"TELEGRAM_SENT={ok} symbol={s['symbol']}")
+        else:
+            print(msg)
+        if ok:
+            state["alerted"][k] = {
+                "symbol": s["symbol"],
+                "c2_time": s["c2_time"],
+                "alerted_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                "touch_close": touch.get("touch_close"),
+            }
+            alerts += 1
+
+    # keep 7 days of alerted keys (5m cadence)
     try:
-        send_telegram(
-            token,
-            chat_id,
-            build_message(matches, args.sweep_mode, btc_view(now_ms), args.daily_mode),
-        )
-        print("TELEGRAM_SENT=True", flush=True)
-        return 0
-    except Exception as e:
-        print(f"TELEGRAM_ERROR={e}", flush=True)
-        return 1
+        keep = {}
+        cutoff = now_ms - 7 * 24 * 3600 * 1000
+        for k, v in state.get("alerted", {}).items():
+            t = v.get("c2_time")
+            if t:
+                tm = int(datetime.strptime(t, "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc).timestamp() * 1000)
+                if tm >= cutoff:
+                    keep[k] = v
+        state["alerted"] = keep
+    except Exception:
+        pass
+
+    save_state(state)
+    log(f"DONE gainers={len(gainers)} setups={len(setups)} alerts={alerts}")
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--no-telegram", action="store_true")
+    p.add_argument("--force-alert", action="store_true")
+    args = p.parse_args()
+    return scan_once(send=not args.no_telegram, force_alert=args.force_alert)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

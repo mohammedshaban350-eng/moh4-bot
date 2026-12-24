@@ -1,8 +1,8 @@
-name: MOH4 Daily Scan
+﻿name: MOH4 Daily Scan
 
 on:
   schedule:
-    # 00:10 UTC = 02:10 بتوقيت القاهرة (بعد إغلاق شمعة Binance بـ 10 دقايق)
+    # 00:10 UTC = 02:10 ╪ذ╪ز┘ê┘é┘è╪ز ╪د┘┘é╪د┘ç╪▒╪ر (╪ذ╪╣╪» ╪ح╪║┘╪د┘é ╪┤┘à╪╣╪ر Binance ╪ذ┘ 10 ╪»┘é╪د┘è┘é)
     - cron: "10 0 * * *"
   workflow_dispatch:
 

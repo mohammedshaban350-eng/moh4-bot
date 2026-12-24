@@ -1,0 +1,55 @@
+name: MOH4 Top Gainers 5m
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: moh4-5m
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Restore state
+        uses: actions/cache/restore@v4
+        with:
+          path: moh4_state.json
+          key: moh4-state-${{ github.run_id }}
+          restore-keys: |
+            moh4-state-
+
+      - name: Run MOH4 (5m top gainers)
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          PYTHONUNBUFFERED: "1"
+          PYTHONIOENCODING: utf-8
+        run: python -X utf8 scan_moh4.py
+
+      - name: Save state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: moh4_state.json
+          key: moh4-state-${{ github.run_id }}
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: moh4-${{ github.run_id }}
+          path: |
+            moh4_matches.csv
+            moh4_state.json
+          if-no-files-found: ignore
+          retention-days: 7

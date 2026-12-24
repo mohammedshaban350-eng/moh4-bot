@@ -3,3 +3,4 @@ moh4_config.json
 .env
 __pycache__/
 *.pyc
+moh4_state.json
